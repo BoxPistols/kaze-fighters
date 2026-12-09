@@ -33,10 +33,27 @@
   }
   canvas {
     display: block;
-    image-rendering: -webkit-optimize-contrast;
-    image-rendering: crisp-edges;
+    /* 描画側が表示サイズ以上の解像度を持つので、拡縮は滑らかに補間させる。
+       crisp-edges のままだと文字の輪郭がギザつく */
     box-shadow: 0 0 0 1px rgba(255,255,255,0.06);
     transform: translateZ(0); /* GPU レイヤー化で多重コンポジット問題回避 */
+  }
+  /* 縦持ちのタッチ端末では画面が小さくなる。横向きを勧める一言を
+     空いている上側に出す（操作は妨げない） */
+  #rotateHint { display: none; }
+  @media (orientation: portrait) and (pointer: coarse) {
+    #rotateHint {
+      display: block;
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 0px) + 16px);
+      left: 16px; right: 16px;
+      text-align: center;
+      color: rgba(235, 235, 245, 0.85);
+      font-size: 14px;
+      line-height: 1.6;
+      pointer-events: none;
+      z-index: 5;
+    }
   }
   /* Touch controls overlay */
   #touchControls {
@@ -250,6 +267,7 @@
 <div id="gameContainer">
   <canvas id="gameCanvas"></canvas>
 </div>
+<p id="rotateHint">横向きにすると、大きな画面で遊べます</p>
 
 <div id="touchControls">
   <div class="touch-area">
