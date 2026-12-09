@@ -8,6 +8,15 @@ const ctx = canvas.getContext('2d');
 
 // === RESPONSIVE CANVAS ===
 let W = 960, H = 540, SCALE = 1;
+// 描画解像度の倍率。論理座標は 960x540 のまま、実ピクセルだけ増やす。
+// 等倍のまま CSS で引き伸ばすと、大きい画面や高精細画面で文字がぼける
+let RES = 1;
+const MAX_RES = 2; // これ以上は塗り面積が増えるだけで見た目の差が出ない
+
+// タイトルメニューの配置。描画とタップ判定で同じ値を使う
+// （別々に書いていた間、判定が描画から最大 15px ずれていた）
+const TITLE_MENU = { y: 262, gap: 40, count: 6 };
+const TITLE_MENU_MODES = ['story','tournament','cpu','pvp','training','options'];
 
 function resizeCanvas() {
   const cw = window.innerWidth, ch = window.innerHeight;
@@ -17,9 +26,12 @@ function resizeCanvas() {
   else { w = cw; h = w / aspect; }
   canvas.style.width = w + 'px';
   canvas.style.height = h + 'px';
-  canvas.width = W;
-  canvas.height = H;
   SCALE = w / W;
+  // 表示サイズ × 画面の精細度に合わせて、0.5 刻みで倍率を決める
+  const dpr = window.devicePixelRatio || 1;
+  RES = Math.min(MAX_RES, Math.max(1, Math.ceil(SCALE * dpr * 2) / 2));
+  canvas.width = Math.round(W * RES);
+  canvas.height = Math.round(H * RES);
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
@@ -1961,13 +1973,16 @@ const _petals = Array.from({length:16},()=>({
 }));
 
 function drawBackground(ctx) {
-  if(!bgCache){bgCache=document.createElement('canvas');bgCache.width=W;bgCache.height=H;bgCacheDirty=true;}
+  const bw=Math.round(W*RES), bh=Math.round(H*RES);
+  // 倍率が変わったら（リサイズ・画面の移動）キャッシュを作り直す
+  if(!bgCache||bgCache.width!==bw||bgCache.height!==bh){bgCache=document.createElement('canvas');bgCache.width=bw;bgCache.height=bh;bgCacheDirty=true;}
   if(bgCacheDirty){
     const bc=bgCache.getContext('2d');
+    bc.setTransform(RES,0,0,RES,0,0);
     _drawBgStatic(bc);
     bgCacheDirty=false;
   }
-  ctx.drawImage(bgCache,0,0);
+  ctx.drawImage(bgCache,0,0,W,H);
 
   const fc=game.frameCount;
 
@@ -2319,7 +2334,10 @@ function drawHUD(ctx) {
   const p2tag=game.mode==='pvp'?'2P':'CPU';
   const p2tagColor=game.mode==='pvp'?'#ff8888':'#ff9966';
   ctx.fillStyle=p2tagColor;ctx.fillText(p2tag,p2X+barW,barY-8);
-  ctx.fillStyle='#fff';ctx.fillText(game.p2Name||(game.mode==='cpu'?'CPU':p2.data.name),p2X+barW-30,barY-8);
+  // 名前がバッジと同じ（CPU 戦で名前未設定）なら重ねて出さない。
+  // 位置はバッジの実幅から決める（固定 30px だと「CPU」の幅に足りず重なる）
+  const p2Label=game.p2Name||(game.mode==='cpu'?'CPU':p2.data.name);
+  if(p2Label!==p2tag){ctx.fillStyle='#fff';ctx.fillText(p2Label,p2X+barW-ctx.measureText(p2tag).width-8,barY-8);}
 
   // SUPER メーター
   const sbW=160,sbH=7,sbY=barY+barH+10;
@@ -2366,8 +2384,9 @@ function drawHUD(ctx) {
   }
 
   // 通算成績（控えめ）
-  ctx.fillStyle='rgba(200,210,230,0.35)';ctx.font='10px sans-serif';ctx.textAlign='left';
-  ctx.fillText(`通算 ${saveData.totalWins}W ${saveData.totalLosses}L  KO:${saveData.totalKOs}`,p1X+30,barY+barH+28);
+  // 勝利マーカーの右隣に置く（固定位置だと 2 個目のマーカーに重なる）
+  ctx.fillStyle='rgba(210,218,235,0.75)';ctx.font='12px sans-serif';ctx.textAlign='left';
+  ctx.fillText(`通算 ${saveData.totalWins}W ${saveData.totalLosses}L  KO:${saveData.totalKOs}`,p1X+12+ROUNDS_TO_WIN*20+4,barY+barH+28);
 
   // 操作ヒント / トレーニング情報
   if(!isMobile){
@@ -2617,8 +2636,8 @@ function drawTitle(ctx) {
   }
 
   // メニュー（間隔ゆったり、サブテキストは box の十分下）
-  const menuY=270;
-  const itemGap=43;
+  const menuY=TITLE_MENU.y;
+  const itemGap=TITLE_MENU.gap;
   const items=['STORY MODE','TOURNAMENT','VS CPU','VS PLAYER','TRAINING','OPTIONS'];
   const subs=['ストーリーを進める','8人勝ち抜きトーナメント','CPU と対戦','友達と対戦','技を試す','難易度・キー設定'];
   const pulse=Math.sin(fc*0.08)*0.5+0.5;
@@ -2645,24 +2664,25 @@ function drawTitle(ctx) {
       ctx.fillText('◆',W/2-150,cy);
       ctx.fillText('◆',W/2+150,cy);
       ctx.textBaseline='alphabetic';
-      // サブテキスト（box の下に余裕を持って配置）
-      ctx.textBaseline='top';
-      ctx.fillStyle='rgba(255,220,180,0.55)';
-      ctx.font='10px sans-serif';
-      ctx.fillText(subs[i],W/2,cy+bh/2+3);
-      ctx.textBaseline='alphabetic';
     } else {
       ctx.textBaseline='middle';
       ctx.font='400 18px "Helvetica Neue", sans-serif';
-      ctx.fillStyle='rgba(150,160,180,0.55)';
+      // 選べる項目なので、暗い背景でも読める明るさを保つ
+      ctx.fillStyle='rgba(205,212,228,0.9)';
       ctx.fillText(item,W/2,cy);
       ctx.textBaseline='alphabetic';
     }
   });
 
+  // 選択中の項目の説明。項目の直下に置くと次の項目と重なるので、
+  // メニューの下に 1 行ぶんの定位置を取る
+  ctx.textAlign='center';ctx.textBaseline='alphabetic';
+  ctx.font='14px sans-serif';ctx.fillStyle='rgba(255,226,190,0.95)';
+  ctx.fillText(subs[game.menuIndex],W/2,menuY+items.length*itemGap+4);
+
   // 操作ヒント
-  ctx.font='12px sans-serif';ctx.fillStyle='rgba(180,180,210,0.45)';ctx.textAlign='center';
-  ctx.fillText(isMobile?'タップで選択':'↑/↓ で選択  ENTER または SPACE で決定',W/2,H-22);
+  ctx.font='12px sans-serif';ctx.fillStyle='rgba(200,200,225,0.75)';
+  ctx.fillText(isMobile?'タップで選択':'↑/↓ で選択  ENTER または SPACE で決定（クリックでも選べます）',W/2,H-16);
 }
 
 // === SETTINGS SCREEN ===
@@ -3226,12 +3246,12 @@ const game = {
   },
 
   _updateTitle() {
-    const N=6;
+    const N=TITLE_MENU.count;
     if(keys['ArrowUp']||keys['KeyW']){if(!this._navHeld){this.menuIndex=(this.menuIndex-1+N)%N;this._navHeld=true;AudioEngine.play('select');}}
     else if(keys['ArrowDown']||keys['KeyS']){if(!this._navHeld){this.menuIndex=(this.menuIndex+1)%N;this._navHeld=true;AudioEngine.play('select');}}
     else this._navHeld=false;
     if(keys['Space']||keys['Enter']){if(!this._confirmHeld){this._confirmHeld=true;
-      const choice=['story','tournament','cpu','pvp','training','options'][this.menuIndex];
+      const choice=TITLE_MENU_MODES[this.menuIndex];
       if(choice==='options'){
         this.state=STATE.SETTINGS;
         this.settingsIndex=0; this.settingsRebindAction=null;
@@ -3572,7 +3592,7 @@ const game = {
 
   render() {
     // 各フレーム冒頭で確実にリセット（多重描画/状態漏れ防止）
-    ctx.setTransform(1,0,0,1,0,0);
+    ctx.setTransform(RES,0,0,RES,0,0);
     ctx.globalAlpha=1;
     ctx.globalCompositeOperation='source-over';
     ctx.filter='none';
@@ -3642,8 +3662,10 @@ const game = {
           ctx.save();
           ctx.translate(W/2,H/2-10);ctx.scale(s,s);
           ctx.globalAlpha=fa;
-          // 衝撃リング
-          if(t>50){
+          // 衝撃リング（t が 60→50 の間だけ広がる）。
+          // t>60 では半径が負になり、arc() が例外を投げて
+          // そのフレームの描画が丸ごと落ちていた
+          if(t>50&&t<=60){
             ctx.save();
             const rt=(60-t)/10;
             ctx.strokeStyle=`rgba(255,200,80,${(1-rt)*0.8})`;ctx.lineWidth=4;
@@ -3909,21 +3931,30 @@ function confirmName() {
 // Mobile: tap on canvas areas for menu
 canvas.addEventListener('click', e => {
   canvas.focus();AudioEngine.ensure();
-  if(!isMobile) return;
   const rect=canvas.getBoundingClientRect();
   const x=(e.clientX-rect.left)/rect.width*W;
   const y=(e.clientY-rect.top)/rect.height*H;
 
+  // タイトルメニューはマウスでも選べる（タッチ端末に限らない）
   if(game.state===STATE.TITLE){
-    const menuY=280;
-    for(let i=0;i<5;i++){
-      if(y>menuY+i*42-20&&y<menuY+i*42+15){game.menuIndex=i;AudioEngine.play('select');
-        game.mode=['story','tournament','cpu','pvp','training'][i];game.state=STATE.NAME_INPUT;
-        const ov=document.getElementById('nameOverlay');const inp=document.getElementById('nameInput');
-        ov.classList.add('active');inp.value=saveData.playerName||'';setTimeout(()=>inp.focus(),100);return;
+    const i=Math.floor((y-TITLE_MENU.y+TITLE_MENU.gap/2)/TITLE_MENU.gap);
+    if(i>=0&&i<TITLE_MENU.count&&Math.abs(x-W/2)<200){
+      game.menuIndex=i;AudioEngine.play('select');
+      const choice=TITLE_MENU_MODES[i];
+      // OPTIONS はキーボード操作と同じく設定画面へ。
+      // 設定画面はキーボード専用（戻るのも ESC）なので、タッチ端末では開かない。
+      // 開くと戻れなくなる
+      if(choice==='options'){
+        if(!isMobile){game.state=STATE.SETTINGS;game.settingsIndex=0;game.settingsRebindAction=null;}
+        return;
       }
+      game.mode=choice;game.state=STATE.NAME_INPUT;
+      const ov=document.getElementById('nameOverlay');const inp=document.getElementById('nameInput');
+      ov.classList.add('active');inp.value=saveData.playerName||'';setTimeout(()=>inp.focus(),100);
     }
+    return;
   }
+  if(!isMobile) return;
   if(game.state===STATE.SELECT){
     const chars=Object.keys(CHARACTERS);
     if(x<W/2){game.selectIndex1=(game.selectIndex1+1)%chars.length;AudioEngine.play('select');}
