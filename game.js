@@ -5,6 +5,17 @@
 
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
+// ぼかし（shadowBlur）は 2D 描画で最も重い。負荷が高いと判断したら一括で切る
+{
+  const desc = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'shadowBlur');
+  if (desc && desc.set && desc.get) {
+    Object.defineProperty(ctx, 'shadowBlur', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { desc.set.call(this, LOW_FX ? 0 : v); },
+    });
+  }
+}
 
 // === RESPONSIVE CANVAS ===
 let W = 960, H = 540, SCALE = 1;
@@ -38,6 +49,8 @@ function resizeCanvas() {
 window.addEventListener('resize', resizeCanvas);
 // 端末の回転とアドレスバーの出入りでは resize が来ないブラウザがある
 window.addEventListener('orientationchange', resizeCanvas);
+document.addEventListener('fullscreenchange', resizeCanvas);
+document.addEventListener('webkitfullscreenchange', resizeCanvas);
 if (window.visualViewport) window.visualViewport.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
@@ -60,6 +73,9 @@ const BACKSTEP_DURATION = 14;
 const THROW_RANGE = 60;
 const DOUBLETAP_WINDOW = 12;
 const MAX_PARTICLES = 200;
+const MAX_PARTICLES_LOW = 80;
+// 描画が追いつかない端末では true にして、ぼかしと粒の数を減らす
+let LOW_FX = false;
 
 // === RENDERING FX HELPERS (CG 調仕上げ用) ===
 // 色操作: hex → rgb 変換と明暗調整
@@ -67,6 +83,13 @@ function _hexToRgb(hex){
   const c=hex.replace('#','');
   if(c.length===3) return [parseInt(c[0]+c[0],16),parseInt(c[1]+c[1],16),parseInt(c[2]+c[2],16)];
   return [parseInt(c.slice(0,2),16),parseInt(c.slice(2,4),16),parseInt(c.slice(4,6),16)];
+}
+// 粒のにじみ色。毎フレーム文字列を組み立てないよう色ごとに覚えておく
+const _glowCache = new Map();
+function _glowColor(color){
+  let c=_glowCache.get(color);
+  if(!c){c=_toRgba(color,0.35);_glowCache.set(color,c);}
+  return c;
 }
 function _toRgba(color,a){
   if(color.startsWith('rgba')||color.startsWith('rgb')) return color.replace(/rgba?\(([^)]+)\)/,(m,v)=>{
@@ -241,6 +264,8 @@ const STATE = {
   TOURNAMENT_CHAMPION: 'tournament_champion',
   SETTINGS: 'settings'
 };
+// 対戦の操作を受け付ける状態（タッチ操作の表示と、パッドの読み替えの切り替えに使う）
+const FIGHT_STATES = new Set([STATE.INTRO, STATE.FIGHTING, STATE.ROUND_END]);
 
 const FSTATE = {
   IDLE: 'idle', WALK_F: 'walk_f', WALK_B: 'walk_b',
@@ -392,6 +417,27 @@ const AudioEngine = {
   }
 };
 
+// === 振動（タッチ端末とゲームパッド） ===
+// level: 0=通常ヒット, 1=ダウン・打ち上げ, 2=KO
+const HAPTIC_LEVELS = [
+  { pattern: 12, duration: 70, weak: 0.3, strong: 0.2 },
+  { pattern: 30, duration: 140, weak: 0.6, strong: 0.5 },
+  { pattern: [40, 30, 70], duration: 260, weak: 1, strong: 0.9 },
+];
+function haptic(level){
+  if(REDUCED_MOTION.matches) return;
+  const h=HAPTIC_LEVELS[level]||HAPTIC_LEVELS[0];
+  try {
+    if(isMobile&&navigator.vibrate) navigator.vibrate(h.pattern);
+    if(saveData.settings.gamepadEnabled&&navigator.getGamepads){
+      for(const pad of navigator.getGamepads()){
+        const act=pad&&pad.vibrationActuator;
+        if(act&&act.playEffect) act.playEffect('dual-rumble',{duration:h.duration,weakMagnitude:h.weak,strongMagnitude:h.strong}).catch(()=>{});
+      }
+    }
+  } catch {}
+}
+
 // === PARTICLE SYSTEM ===
 class Particle {
   constructor(x,y,vx,vy,life,color,size,type='circle') {
@@ -406,7 +452,7 @@ class Particle {
     if(this.type==='circle'){
       // 二重円で簡易グロー（gradient を使わない）
       const r=this.size*a;
-      ctx.fillStyle=_toRgba(this.color,0.35);
+      ctx.fillStyle=_glowColor(this.color);
       ctx.beginPath();ctx.arc(this.x,this.y,r*1.6,0,Math.PI*2);ctx.fill();
       ctx.fillStyle=this.color;
       ctx.beginPath();ctx.arc(this.x,this.y,r*0.7,0,Math.PI*2);ctx.fill();
@@ -424,7 +470,22 @@ class Particle {
 }
 const particles = [];
 
-function _addP(p) { if(particles.length<MAX_PARTICLES) particles.push(p); }
+// 使い終わった粒はここへ戻して使い回す（ヒットのたびに確保と解放を繰り返さない）
+const particlePool = [];
+function _spawnP(x,y,vx,vy,life,color,size,type='circle') {
+  if(particles.length>=(LOW_FX?MAX_PARTICLES_LOW:MAX_PARTICLES)) return;
+  const p=particlePool.pop()||new Particle(0,0,0,0,1,color,1);
+  p.x=x;p.y=y;p.vx=vx;p.vy=vy;p.life=life;p.maxLife=life;p.color=color;p.size=size;p.type=type;
+  particles.push(p);
+}
+function updateParticles() {
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    if(p.update()) continue;
+    // 加算合成なので描画順は見た目に影響しない。末尾と入れ替えて詰める
+    particles[i]=particles[particles.length-1];particles.pop();particlePool.push(p);
+  }
+}
 
 // === DAMAGE NUMBERS ===
 class DamageNumber {
@@ -466,20 +527,20 @@ function spawnDamageNumber(x, y, damage, isHeavy) {
 
 function spawnHitParticles(x,y,color,count=12) {
   for(let i=0;i<count;i++){const a=Math.random()*Math.PI*2,s=2+Math.random()*5;
-    _addP(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s-2,15+Math.random()*15,color,3+Math.random()*4,Math.random()>0.5?'circle':'rect'));}
+    _spawnP(x,y,Math.cos(a)*s,Math.sin(a)*s-2,15+Math.random()*15,color,3+Math.random()*4,Math.random()>0.5?'circle':'rect');}
 }
 function spawnBlockParticles(x,y) {
   for(let i=0;i<6;i++){const a=-Math.PI/2+(Math.random()-0.5)*Math.PI,s=2+Math.random()*3;
-    _addP(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,10+Math.random()*10,'#88ccff',2+Math.random()*3,'rect'));}
+    _spawnP(x,y,Math.cos(a)*s,Math.sin(a)*s,10+Math.random()*10,'#88ccff',2+Math.random()*3,'rect');}
 }
 function spawnFireball(x,y,color) {
-  for(let i=0;i<4;i++) _addP(new Particle(x+(Math.random()-0.5)*10,y+(Math.random()-0.5)*10,(Math.random()-0.5)*2,(Math.random()-0.5)*2-1,8+Math.random()*8,color,4+Math.random()*5,'circle'));
+  for(let i=0;i<4;i++) _spawnP(x+(Math.random()-0.5)*10,y+(Math.random()-0.5)*10,(Math.random()-0.5)*2,(Math.random()-0.5)*2-1,8+Math.random()*8,color,4+Math.random()*5,'circle');
 }
 function spawnDashTrail(x,y,color) {
-  for(let i=0;i<3;i++) _addP(new Particle(x+(Math.random()-0.5)*20,y-20+(Math.random()-0.5)*40,(Math.random()-0.5),(Math.random()-0.5),8+Math.random()*6,color,3+Math.random()*3,'rect'));
+  for(let i=0;i<3;i++) _spawnP(x+(Math.random()-0.5)*20,y-20+(Math.random()-0.5)*40,(Math.random()-0.5),(Math.random()-0.5),8+Math.random()*6,color,3+Math.random()*3,'rect');
 }
 function spawnThrowEffect(x,y) {
-  for(let i=0;i<8;i++){const a=(i/8)*Math.PI*2; _addP(new Particle(x,y,Math.cos(a)*4,Math.sin(a)*4,12,'#ffaa44',4,'circle'));}
+  for(let i=0;i<8;i++){const a=(i/8)*Math.PI*2; _spawnP(x,y,Math.cos(a)*4,Math.sin(a)*4,12,'#ffaa44',4,'circle');}
 }
 
 // === INPUT MANAGER ===
@@ -721,6 +782,46 @@ function _readGamepad(){
   }
   return {};
 }
+// 対戦以外の画面とポーズ中は、パッドをキーボードの操作に読み替える。
+// 各画面のキー処理をそのまま使えるので、画面ごとの対応が要らない
+const PAD_MENU_MAP=[[12,'ArrowUp'],[13,'ArrowDown'],[14,'ArrowLeft'],[15,'ArrowRight'],[0,'Enter'],[1,'Escape']];
+const _padMenuHeld={};
+function syncPadMenuKeys(){
+  const inMenu=game.paused||!FIGHT_STATES.has(game.state);
+  let pad=null;
+  if(inMenu&&saveData.settings.gamepadEnabled&&typeof navigator!=='undefined'&&navigator.getGamepads){
+    try { for(const p of navigator.getGamepads()) if(p){pad=p;break;} } catch {}
+  }
+  if(pad){
+    _padPrev.heavy=!!(pad.buttons[2]&&pad.buttons[2].pressed);
+    _padPrev.special=!!(pad.buttons[3]&&pad.buttons[3].pressed);
+  }
+  for(const [btn,code] of PAD_MENU_MAP){
+    let down=false;
+    if(pad){
+      down=!!(pad.buttons[btn]&&pad.buttons[btn].pressed);
+      if(code==='ArrowUp') down=down||pad.axes[1]<-0.5;
+      if(code==='ArrowDown') down=down||pad.axes[1]>0.5;
+      if(code==='ArrowLeft') down=down||pad.axes[0]<-0.5;
+      if(code==='ArrowRight') down=down||pad.axes[0]>0.5;
+    }
+    // 対戦側の「押した瞬間」判定にも押下状態を引き継ぐ。決定ボタンを
+    // 押したまま対戦に入っても、開幕で攻撃が暴発しない
+    if(pad&&btn<4){
+      const held=!!(pad.buttons[btn]&&pad.buttons[btn].pressed);
+      if(btn===0){_padPrev.light=held;_padPrev.attack=held;}
+      else if(btn===1) _padPrev.throw_btn=held;
+    }
+    if(down===!!_padMenuHeld[code]) continue;
+    _padMenuHeld[code]=down;keys[code]=down;
+    if(down){
+      keyPressLatch[code]=true;
+      // 名前入力は HTML の入力欄なので、決定だけ直接つなぐ
+      if(code==='Enter'&&game.state===STATE.NAME_INPUT) confirmName();
+    }
+  }
+}
+
 // START ボタンの押下（ポーズ用）。対戦入力とは別に見る
 let _padStartPrev=false;
 function padStartPressed(){
@@ -1208,10 +1309,10 @@ class Fighter {
     }
     this.hp-=damage;this.super=Math.min(this.maxSuper,this.super+damage*0.8);this.flashTimer=8;
     spawnDamageNumber(this.x, this.y - this.bodyH - 10, damage, damage >= 14);
-    if(this.hp<=0){this.hp=0;this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=60;this.vx=attackerDir*knockback*1.5;this.vy=-8;AudioEngine.play('ko');game.screenShake=15;game.slowMoFrames=30;game.screenFlash=8;game.screenFlashColor='#ffcc00';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ffaa00',25);}
-    else if(knockback>10||flags.forceKnockdown){this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=30;this.vx=attackerDir*knockback;this.vy=-6;game.screenShake=8;game.screenFlash=4;game.screenFlashColor='#ff8844';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ff6600',18);}
-    else if(flags.launch){this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=40;this.vx=attackerDir*knockback*0.5;this.vy=-12;game.screenShake=8;game.screenFlash=4;game.screenFlashColor='#ffdd44';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ff8800',15);}
-    else{this.fstate=FSTATE.HIT;this.hitStun=hitstun;this.vx=attackerDir*knockback;game.screenShake=4;if(damage>=10){game.screenFlash=2;game.screenFlashColor='#ffffff';}spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ffcc00',10);}
+    if(this.hp<=0){this.hp=0;this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=60;this.vx=attackerDir*knockback*1.5;this.vy=-8;AudioEngine.play('ko');game.screenShake=15;haptic(2);game.slowMoFrames=30;game.screenFlash=8;game.screenFlashColor='#ffcc00';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ffaa00',25);}
+    else if(knockback>10||flags.forceKnockdown){this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=30;this.vx=attackerDir*knockback;this.vy=-6;game.screenShake=8;haptic(1);game.screenFlash=4;game.screenFlashColor='#ff8844';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ff6600',18);}
+    else if(flags.launch){this.fstate=FSTATE.KNOCKDOWN;this.knockdownTime=40;this.vx=attackerDir*knockback*0.5;this.vy=-12;game.screenShake=8;haptic(1);game.screenFlash=4;game.screenFlashColor='#ffdd44';spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ff8800',15);}
+    else{this.fstate=FSTATE.HIT;this.hitStun=hitstun;this.vx=attackerDir*knockback;game.screenShake=4;haptic(0);if(damage>=10){game.screenFlash=2;game.screenFlashColor='#ffffff';}spawnHitParticles(this.x,this.y-this.bodyH*0.5,'#ffcc00',10);}
     this.attackFrame=0;this.attackData=null;this.attackName='';this.isRushing=false;this.isDiving=false;
   }
 
@@ -2810,13 +2911,41 @@ function drawTitle(ctx) {
   ctx.fillText(isMobile?'タップで選択':'↑/↓ で選択  ENTER または SPACE で決定（クリックでも選べます）',W/2,H-16);
 }
 
+// === 全画面表示 ===
+const fullscreenSupported = () => {
+  const el=document.documentElement;
+  return !!(el.requestFullscreen||el.webkitRequestFullscreen);
+};
+const isFullscreen = () => !!(document.fullscreenElement||document.webkitFullscreenElement);
+function toggleFullscreen(){
+  try {
+    if(isFullscreen()){
+      const exit=document.exitFullscreen||document.webkitExitFullscreen;
+      if(exit){const r=exit.call(document);if(r&&r.catch)r.catch(()=>{});}
+    } else {
+      const el=document.documentElement;
+      const req=el.requestFullscreen||el.webkitRequestFullscreen;
+      if(req){const r=req.call(el);if(r&&r.catch)r.catch(()=>{});}
+    }
+  } catch {}
+}
+
 // === SETTINGS SCREEN ===
 function _settingsRows(){
   const rows=[];
+  // タッチ端末ではキー割り当てを出さない（使わない項目で画面が埋まる）
+  if(isMobile){
+    rows.push({type:'difficulty', label:'難易度', adjust:true});
+    rows.push({type:'sound', label:'サウンド', adjust:true});
+    if(fullscreenSupported()) rows.push({type:'fullscreen', label:'全画面表示', adjust:true});
+    rows.push({type:'back', label:'タイトルに戻る'});
+    return rows;
+  }
   rows.push({type:'difficulty', label:'難易度', adjust:true});
   rows.push({type:'controlScheme', label:'操作モード', adjust:true});
   rows.push({type:'gamepad', label:'ゲームパッド', adjust:true});
   rows.push({type:'sound', label:'サウンド', adjust:true});
+  if(fullscreenSupported()) rows.push({type:'fullscreen', label:'全画面表示', adjust:true});
   rows.push({type:'header', label:'— 1P キー設定 —'});
   for(const a of ['up','down','left','right','attack','light','heavy','special','throw_btn','guard']){
     rows.push({type:'keybind', label:_actionLabel(a), action:a, player:'p1'});
@@ -2857,6 +2986,8 @@ function _settingsAdjust(row, dir){
     Storage.save(saveData);
   } else if(row.type==='sound'){
     AudioEngine.setMuted(!s.muted);
+  } else if(row.type==='fullscreen'){
+    toggleFullscreen();
   }
 }
 
@@ -2875,6 +3006,7 @@ function _settingsValueText(row){
     return s.gamepadEnabled?(id?`接続中: ${id.substring(0,28)}`:'有効 (未検出)'):'無効';
   }
   if(row.type==='sound') return s.muted?'OFF':'ON';
+  if(row.type==='fullscreen') return isFullscreen()?'ON':'OFF';
   if(row.type==='keybind'){
     return _keyDisplay(s.keybinds[row.player||'p1'][row.action]);
   }
@@ -2896,6 +3028,37 @@ function _keyDisplay(code){
   })[code] || code.replace(/^Key/,'').replace(/^Digit/,'');
 }
 
+// タッチ端末用の設定画面。行を大きく取り、行のタップで値を切り替える。
+// 描画とタップ判定で同じ配置を使う
+const SETTINGS_TOUCH = { x: 170, y: 92, w: 620, rowH: 72, gap: 14 };
+function settingsTouchRowAt(x,y){
+  const L=SETTINGS_TOUCH, n=_settingsRows().length;
+  if(x<L.x||x>L.x+L.w) return -1;
+  const i=Math.floor((y-L.y)/(L.rowH+L.gap));
+  if(i<0||i>=n) return -1;
+  return (y-L.y)-i*(L.rowH+L.gap)<=L.rowH?i:-1;
+}
+function drawSettingsTouch(ctx){
+  const L=SETTINGS_TOUCH, rows=_settingsRows();
+  rows.forEach((row,i)=>{
+    const y=L.y+i*(L.rowH+L.gap), sel=i===game.settingsIndex;
+    FX.glass(ctx,L.x,y,L.w,L.rowH,14,sel?'rgba(60,48,24,0.75)':'rgba(12,16,30,0.7)',sel?'rgba(255,210,120,0.7)':'rgba(160,180,230,0.3)');
+    const ty=y+L.rowH/2+8;
+    ctx.font='bold 24px sans-serif';
+    if(row.type==='back'){
+      ctx.textAlign='center';ctx.fillStyle='#e6ebff';ctx.fillText(row.label,L.x+L.w/2,ty);
+      return;
+    }
+    ctx.textAlign='left';ctx.fillStyle='#e6ebff';ctx.fillText(row.label,L.x+28,ty);
+    const v=_settingsValueText(row);
+    ctx.textAlign='right';
+    ctx.fillStyle=row.type==='difficulty'?(DIFFICULTIES[saveData.settings.difficulty]||DIFFICULTIES.normal).color:(v==='ON'?'#88ddaa':'#9aa');
+    ctx.fillText(v,L.x+L.w-28,ty);
+  });
+  ctx.textAlign='center';ctx.fillStyle='rgba(200,210,235,0.75)';ctx.font='16px sans-serif';
+  ctx.fillText('行をタップして切り替え',W/2,H-22);
+}
+
 function drawSettings(ctx){
   const fc=game.frameCount;
   // 背景
@@ -2914,6 +3077,8 @@ function drawSettings(ctx){
   ctx.fillText('OPTIONS',W/2,38);
   ctx.fillStyle='rgba(180,200,230,0.5)';ctx.font='10px sans-serif';
   ctx.fillText('— 設定 —',W/2,52);
+
+  if(isMobile){drawSettingsTouch(ctx);return;}
 
   // パネル
   const px=40,py=68,pw=W-80,ph=H-130;
@@ -2968,8 +3133,8 @@ function drawSettings(ctx){
     } else if(row.type==='gamepad'){
       ctx.fillStyle=saveData.settings.gamepadEnabled?'#88ddaa':'#888';ctx.font='13px sans-serif';ctx.textAlign='right';
       ctx.fillText(_settingsValueText(row),px+pw-24,ry+15);
-    } else if(row.type==='sound'){
-      ctx.fillStyle=saveData.settings.muted?'#888':'#88ddaa';ctx.font='bold 13px sans-serif';ctx.textAlign='right';
+    } else if(row.type==='sound'||row.type==='fullscreen'){
+      ctx.fillStyle=_settingsValueText(row)==='ON'?'#88ddaa':'#888';ctx.font='bold 13px sans-serif';ctx.textAlign='right';
       ctx.fillText(`◀ ${_settingsValueText(row)} ▶`,px+pw-24,ry+15);
     } else if(row.type==='keybind'){
       const isRebinding=game.settingsRebindAction===row.action&&game.settingsRebindPlayer===row.player&&isSel;
@@ -3380,7 +3545,7 @@ const game = {
       case STATE.TOURNAMENT_CHAMPION: this._updateMatchEnd();break;
     }
 
-    for(let i=particles.length-1;i>=0;i--){if(!particles[i].update())particles.splice(i,1);}
+    updateParticles();
     this.screenShake*=SHAKE_DECAY;if(this.screenShake<0.5)this.screenShake=0;
   },
 
@@ -4125,11 +4290,9 @@ canvas.addEventListener('click', e => {
     if(i>=0&&i<TITLE_MENU.count&&Math.abs(x-W/2)<200){
       game.menuIndex=i;AudioEngine.play('select');
       const choice=TITLE_MENU_MODES[i];
-      // OPTIONS はキーボード操作と同じく設定画面へ。
-      // 設定画面はキーボード専用（戻るのも ESC）なので、タッチ端末では開かない。
-      // 開くと戻れなくなる
+      // OPTIONS はキーボード操作と同じく設定画面へ（タッチ端末は専用の配置で出す）
       if(choice==='options'){
-        if(!isMobile){game.state=STATE.SETTINGS;game.settingsIndex=0;game.settingsRebindAction=null;}
+        game.state=STATE.SETTINGS;game.settingsIndex=0;game.settingsRebindAction=null;
         return;
       }
       game.mode=choice;game.state=STATE.NAME_INPUT;
@@ -4139,6 +4302,15 @@ canvas.addEventListener('click', e => {
     return;
   }
   if(!isMobile) return;
+  if(game.state===STATE.SETTINGS){
+    const i=settingsTouchRowAt(x,y);
+    if(i<0) return;
+    const row=_settingsRows()[i];
+    game.settingsIndex=i;AudioEngine.play('select');
+    if(row.type==='back') game.state=STATE.TITLE;
+    else _settingsAdjust(row,1);
+    return;
+  }
   if(game.state===STATE.SELECT){
     const chars=Object.keys(CHARACTERS);
     if(x<W/2){game.selectIndex1=(game.selectIndex1+1)%chars.length;AudioEngine.play('select');}
@@ -4169,9 +4341,27 @@ function reportOnce(where, e){
   reportedErrors.add(key);
   console.error(where + ' error:', e);
 }
+// フレーム時間の移動平均が SLOW_FRAME_MS を超えたまま SLOW_HOLD_MS 続いたら、
+// 演出を軽くする。一度下げたら戻さない（上げ下げを繰り返すと見た目がちらつく）。
+// 平均で見るので、単発の引っかかりでは下がらず、平均が戻れば計り直しになる
+const SLOW_FRAME_MS = 28, SLOW_HOLD_MS = 3000;
+const FRAME_AVG_WEIGHT = 0.1, FRAME_SAMPLE_MAX_MS = 500;
+let frameAvgMs = STEP_MS, slowStreakMs = 0, skipFrameCost = false;
+// 裏から戻った直後の 1 フレームは、止まっていた時間であって負荷ではない
+document.addEventListener('visibilitychange', () => { skipFrameCost = true; });
+function watchFrameCost(dt){
+  if (LOW_FX || document.hidden) return;
+  if (skipFrameCost) { skipFrameCost = false; return; }
+  const sample = Math.min(dt, FRAME_SAMPLE_MAX_MS);
+  frameAvgMs += (sample - frameAvgMs) * FRAME_AVG_WEIGHT;
+  slowStreakMs = frameAvgMs > SLOW_FRAME_MS ? slowStreakMs + sample : 0;
+  if (slowStreakMs > SLOW_HOLD_MS) LOW_FX = true;
+}
 function gameLoop(now){
   let dt = lastFrameTime ? now - lastFrameTime : STEP_MS;
   lastFrameTime = now;
+  watchFrameCost(dt);
+  syncPadMenuKeys();
   if (dt > MAX_FRAME_MS) dt = MAX_FRAME_MS;
   // 60Hz の画面では計測の揺れで 0 回 / 2 回のステップが混ざる。近ければ 1 回に丸める
   if (Math.abs(dt - STEP_MS) < 2) dt = STEP_MS;
@@ -4194,10 +4384,11 @@ let pauseBtnShown = false;
 const touchControlsEl = document.getElementById('touchControls');
 let touchHiddenForPause = false;
 function syncPauseButton(){
-  // ポーズ中はタッチ操作を隠す。重なってメニューを押せなくなる
-  if (game.paused !== touchHiddenForPause) {
-    touchHiddenForPause = game.paused;
-    touchControlsEl.style.visibility = game.paused ? 'hidden' : '';
+  // タッチ操作は対戦中だけ出す。メニューやポーズに重なると項目を押せなくなる
+  const hideTouch = game.paused || !FIGHT_STATES.has(game.state);
+  if (hideTouch !== touchHiddenForPause) {
+    touchHiddenForPause = hideTouch;
+    touchControlsEl.style.visibility = hideTouch ? 'hidden' : '';
   }
   const show = game.state === STATE.FIGHTING && !game.paused;
   if (show === pauseBtnShown) return;

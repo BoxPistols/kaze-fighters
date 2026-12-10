@@ -83,7 +83,11 @@
     pointer-events: none;
     z-index: 10;
   }
-  #touchControls.active { display: flex; justify-content: space-between; align-items: flex-end; padding: 10px; }
+  #touchControls.active {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    /* 横持ちでは切り欠きが左右に来る。ボタンが隠れないよう避ける */
+    padding: 10px max(10px, env(safe-area-inset-right, 0px)) 10px max(10px, env(safe-area-inset-left, 0px));
+  }
   .touch-area { pointer-events: auto; }
   .dpad {
     position: relative;
