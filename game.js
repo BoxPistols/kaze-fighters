@@ -517,9 +517,11 @@ function releaseAllInput() {
   for (const code in keyReleasePending) delete keyReleasePending[code];
   for (const k in touchInput) touchInput[k] = false;
 }
-window.addEventListener('blur', () => { releaseAllInput(); game.autoPause(); });
+// game はこの下で定義される。読み込み中にフォーカスが外れても例外にしない
+const autoPauseGame = () => { if (typeof game !== 'undefined') game.autoPause(); };
+window.addEventListener('blur', () => { releaseAllInput(); autoPauseGame(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { releaseAllInput(); game.autoPause(); AudioEngine.suspend(); }
+  if (document.hidden) { releaseAllInput(); autoPauseGame(); AudioEngine.suspend(); }
   else AudioEngine.resume();
 });
 
