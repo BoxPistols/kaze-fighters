@@ -30,11 +30,19 @@ function resizeCanvas() {
   // 表示サイズ × 画面の精細度に合わせて、0.5 刻みで倍率を決める
   const dpr = window.devicePixelRatio || 1;
   RES = Math.min(MAX_RES, Math.max(1, Math.ceil(SCALE * dpr * 2) / 2));
-  canvas.width = Math.round(W * RES);
-  canvas.height = Math.round(H * RES);
+  // 同じ寸法なら触らない（canvas.width への代入は描画内容を消す）
+  const pw = Math.round(W * RES), ph = Math.round(H * RES);
+  if (canvas.width !== pw) canvas.width = pw;
+  if (canvas.height !== ph) canvas.height = ph;
 }
 window.addEventListener('resize', resizeCanvas);
+// 端末の回転とアドレスバーの出入りでは resize が来ないブラウザがある
+window.addEventListener('orientationchange', resizeCanvas);
+if (window.visualViewport) window.visualViewport.addEventListener('resize', resizeCanvas);
 resizeCanvas();
+
+// OS の「視差効果を減らす」。画面揺れを止める
+const REDUCED_MOTION = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
 // === CONSTANTS ===
 const GROUND_Y = 440;
@@ -136,8 +144,8 @@ const FX = {
 const Storage = {
   _key: 'kazeFighters',
   load() {
-    try { return JSON.parse(localStorage.getItem(this._key)) || this._default(); }
-    catch { return this._default(); }
+    try { return JSON.parse(localStorage.getItem(this._key)); }
+    catch { return null; }
   },
   save(data) {
     try { localStorage.setItem(this._key, JSON.stringify(data)); } catch {}
@@ -177,23 +185,51 @@ function defaultSettings(){
     controlScheme:'standard',
     keybinds:{ p1:{...DEFAULT_KEYBINDS_P1}, p2:{...DEFAULT_KEYBINDS_P2} },
     gamepadEnabled:true,
+    muted:false,
   };
 }
 
-let saveData = Storage.load();
-// 古いデータの移行（settings 欠落時にデフォルトを補完）
-if(!saveData.settings) saveData.settings = defaultSettings();
-else {
-  const ds=defaultSettings();
-  if(!saveData.settings.keybinds) saveData.settings.keybinds=ds.keybinds;
-  else {
-    for(const p of ['p1','p2']){
-      if(!saveData.settings.keybinds[p]) saveData.settings.keybinds[p]={...ds.keybinds[p]};
-      else for(const k in ds.keybinds[p]) if(!saveData.settings.keybinds[p][k]) saveData.settings.keybinds[p][k]=ds.keybinds[p][k];
+// 保存データは外から書き換えられる・壊れることがある前提で読む。
+// 既定値の上に「型と値が正しい項目だけ」を載せる。知らない項目は捨てる
+const SAVE_VERSION = 2;
+function sanitizeSave(raw){
+  const d=Storage._default();
+  d.version=SAVE_VERSION;
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)) return d;
+  if(typeof raw.playerName==='string') d.playerName=raw.playerName.slice(0,12);
+  for(const k of ['totalWins','totalLosses','totalKOs']){
+    if(Number.isFinite(raw[k])&&raw[k]>=0) d[k]=Math.floor(raw[k]);
+  }
+  const sc=raw.storyCompleted;
+  if(sc&&typeof sc==='object'&&!Array.isArray(sc)){
+    for(const k of Object.keys(sc)) if(sc[k]===true) d.storyCompleted[k]=true;
+  }
+  const rs=raw.settings;
+  if(rs&&typeof rs==='object'&&!Array.isArray(rs)){
+    const ds=d.settings;
+    if(typeof rs.difficulty==='string'&&Object.hasOwn(DIFFICULTIES,rs.difficulty)) ds.difficulty=rs.difficulty;
+    if(typeof rs.controlScheme==='string'&&Object.hasOwn(CONTROL_SCHEMES,rs.controlScheme)) ds.controlScheme=rs.controlScheme;
+    if(typeof rs.gamepadEnabled==='boolean') ds.gamepadEnabled=rs.gamepadEnabled;
+    if(typeof rs.muted==='boolean') ds.muted=rs.muted;
+    const rk=rs.keybinds;
+    if(rk&&typeof rk==='object'){
+      for(const pl of ['p1','p2']){
+        const src=rk[pl];
+        if(!src||typeof src!=='object') continue;
+        for(const k of Object.keys(ds.keybinds[pl])){
+          if(typeof src[k]==='string'&&src[k].length>0&&src[k].length<=32) ds.keybinds[pl][k]=src[k];
+        }
+      }
     }
   }
-  for(const k of ['difficulty','controlScheme','gamepadEnabled']) if(saveData.settings[k]===undefined) saveData.settings[k]=ds[k];
+  return d;
 }
+
+let saveData = sanitizeSave(Storage.load());
+
+// ポーズメニュー。描画・キー操作・タップ判定で同じ並びと配置を使う
+const PAUSE_ITEMS = ['resume','sound','quit'];
+const PAUSE_MENU = { y: H/2+106, gap: 28, halfWidth: 150 };
 
 const STATE = {
   TITLE: 'title', NAME_INPUT: 'name_input',
@@ -234,16 +270,43 @@ const SFX_DEFS = {
 
 const AudioEngine = {
   ctx: null,
-  init() { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); },
-  ensure() { if (!this.ctx) this.init(); if (this.ctx.state === 'suspended') this.ctx.resume(); },
+  master: null,
+  init() {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    this.ctx = new Ctor();
+    // すべての音はここを通す。ミュートはこの 1 点で切る
+    this.master = this.ctx.createGain();
+    this.master.gain.value = saveData.settings.muted ? 0 : 1;
+    this.master.connect(this.ctx.destination);
+  },
+  // 音が出せる状態なら true。出せない環境でもゲームは止めない
+  ensure() {
+    try {
+      if (!this.ctx) this.init();
+      if (!this.ctx) return false;
+      if (this.ctx.state === 'suspended' && !document.hidden) this.ctx.resume();
+      return true;
+    } catch { return false; }
+  },
+  setMuted(muted) {
+    saveData.settings.muted = !!muted; Storage.save(saveData);
+    if (this.master) this.master.gain.value = muted ? 0 : 1;
+  },
+  // タブが裏に回ったら止め、戻ったら再開する
+  suspend() { try { if (this.ctx && this.ctx.state === 'running') this.ctx.suspend(); } catch {} },
+  resume() { try { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); } catch {} },
 
   play(type) {
-    this.ensure();
+    if (!this.ensure()) return;
+    try { this._play(type); } catch {}
+  },
+  _play(type) {
     const c = this.ctx, now = c.currentTime;
     const def = SFX_DEFS[type];
 
     if (def) {
-      const g = c.createGain(); g.connect(c.destination);
+      const g = c.createGain(); g.connect(this.master);
       for (const [wave,f0,f1,dur,vol] of def.osc) {
         const o = c.createOscillator();
         o.type = wave;
@@ -258,29 +321,29 @@ const AudioEngine = {
     }
 
     // Complex sounds that need custom logic
-    const g = c.createGain(); g.connect(c.destination);
+    const g = c.createGain(); g.connect(this.master);
     if (type === 'throw') {
       for(let i=0;i<2;i++){const o=c.createOscillator(),tg=c.createGain(),t=now+i*0.15;
         o.type='square';o.frequency.setValueAtTime(180-i*60,t);o.frequency.exponentialRampToValueAtTime(60,t+0.15);
         tg.gain.setValueAtTime(0.3,t);tg.gain.exponentialRampToValueAtTime(0.001,t+0.2);
-        o.connect(tg);tg.connect(c.destination);o.start(t);o.stop(t+0.25);}
+        o.connect(tg);tg.connect(this.master);o.start(t);o.stop(t+0.25);}
       this._noise(g,now+0.1,0.15,0.25);
     } else if (type === 'special') {
       for(let i=0;i<3;i++){const o=c.createOscillator(),sg=c.createGain();
         o.type='sine';o.frequency.setValueAtTime(400+i*200,now);o.frequency.exponentialRampToValueAtTime(100+i*50,now+0.3);
         sg.gain.setValueAtTime(0.2,now);sg.gain.exponentialRampToValueAtTime(0.001,now+0.3);
-        o.connect(sg);sg.connect(c.destination);o.start(now);o.stop(now+0.35);}
+        o.connect(sg);sg.connect(this.master);o.start(now);o.stop(now+0.35);}
       this._noise(g,now,0.15,0.3);
     } else if (type === 'ko') {
       for(let i=0;i<5;i++){const o=c.createOscillator(),kg=c.createGain(),t=now+i*0.1;
         o.type=i%2===0?'sawtooth':'square';o.frequency.setValueAtTime(200+i*100,t);
         o.frequency.exponentialRampToValueAtTime(50,t+0.3);kg.gain.setValueAtTime(0.3,t);
-        kg.gain.exponentialRampToValueAtTime(0.001,t+0.4);o.connect(kg);kg.connect(c.destination);o.start(t);o.stop(t+0.4);}
+        kg.gain.exponentialRampToValueAtTime(0.001,t+0.4);o.connect(kg);kg.connect(this.master);o.start(t);o.stop(t+0.4);}
     } else if (type === 'round') {
       [523,659,784].forEach((f,i)=>{const o=c.createOscillator(),rg=c.createGain();
         o.type='sine';o.frequency.value=f;rg.gain.setValueAtTime(0,now+i*0.15);
         rg.gain.linearRampToValueAtTime(0.2,now+i*0.15+0.05);rg.gain.exponentialRampToValueAtTime(0.001,now+i*0.15+0.3);
-        o.connect(rg);rg.connect(c.destination);o.start(now+i*0.15);o.stop(now+i*0.15+0.35);});
+        o.connect(rg);rg.connect(this.master);o.start(now+i*0.15);o.stop(now+i*0.15+0.35);});
     }
   },
 
@@ -288,9 +351,9 @@ const AudioEngine = {
   _bgmNodes: null,
   startBGM() {
     if(this._bgmNodes) return;
-    this.ensure();
+    if(!this.ensure()) return;
     const c=this.ctx;
-    const master=c.createGain(); master.gain.value=0.08; master.connect(c.destination);
+    const master=c.createGain(); master.gain.value=0.08; master.connect(this.master);
 
     // Bass loop
     const bassOsc=c.createOscillator(); bassOsc.type='triangle'; bassOsc.frequency.value=55;
@@ -313,6 +376,8 @@ const AudioEngine = {
   stopBGM() {
     if(!this._bgmNodes) return;
     const n=this._bgmNodes;
+    // 起点を置かないと、ランプは直前のイベント時刻から始まり一瞬で無音になる
+    n.master.gain.setValueAtTime(n.master.gain.value, this.ctx.currentTime);
     n.master.gain.linearRampToValueAtTime(0, this.ctx.currentTime+0.5);
     setTimeout(()=>{try{n.bassOsc.stop();n.lfo.stop();n.pad.stop();}catch{}},600);
     this._bgmNodes=null;
@@ -425,11 +490,57 @@ const keyPrevState = {};
 const touchInput = { left:false,right:false,up:false,down:false,light:false,heavy:false,special:false,throw_btn:false,guard:false };
 let isMobile = false;
 
-window.addEventListener('keydown', e => { keys[e.code]=true; if(e.code!=='F5'&&e.code!=='F12') e.preventDefault(); });
-window.addEventListener('keyup', e => { keys[e.code]=false; e.preventDefault(); });
+// 1 ステップより短い「押して離す」も取りこぼさないよう、押下はここに溜めておく
+const keyPressLatch = {};
+// ブラウザ自身の操作（再読み込み・タブ移動・開発者ツール）は奪わない
+const isBrowserShortcut = e => e.ctrlKey || e.metaKey || e.altKey || /^F\d+$/.test(e.code) || e.code === 'Tab';
+
+window.addEventListener('keydown', e => {
+  if (isBrowserShortcut(e)) return;
+  if (!e.repeat) keyPressLatch[e.code] = true;
+  keys[e.code] = true;
+  e.preventDefault();
+});
+// まだ読まれていない押下は、離されても 1 ステップ分は「押されている」に保つ。
+// メニューは押しっぱなしの状態を見るので、一瞬のタップがそのままだと届かない
+const keyReleasePending = {};
+window.addEventListener('keyup', e => {
+  if (keyPressLatch[e.code]) keyReleasePending[e.code] = 1;
+  else keys[e.code] = false;
+  if (!isBrowserShortcut(e)) e.preventDefault();
+});
+
+// 押しっぱなしのまま窓を離れると keyup が届かず、キーが押されたままになる
+function releaseAllInput() {
+  for (const code in keys) keys[code] = false;
+  for (const code in keyPressLatch) keyPressLatch[code] = false;
+  for (const code in keyReleasePending) delete keyReleasePending[code];
+  for (const k in touchInput) touchInput[k] = false;
+}
+// game はこの下で定義される。読み込み中にフォーカスが外れても例外にしない
+const autoPauseGame = () => { if (typeof game !== 'undefined') game.autoPause(); };
+window.addEventListener('blur', () => { releaseAllInput(); autoPauseGame(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { releaseAllInput(); autoPauseGame(); AudioEngine.suspend(); }
+  else AudioEngine.resume();
+});
 
 function updateInputState() {
-  for(const code in keys) { keyJustPressed[code]=keys[code]&&!keyPrevState[code]; keyPrevState[code]=keys[code]; }
+  for (const code in keyPressLatch) if (keyPressLatch[code] && !(code in keys)) keys[code] = false;
+  for(const code in keys) {
+    keyJustPressed[code]=!!keyPressLatch[code]||(keys[code]&&!keyPrevState[code]);
+    keyPrevState[code]=keys[code]; keyPressLatch[code]=false;
+  }
+  for (const code in keyReleasePending) {
+    if (keyReleasePending[code] === 2) { keys[code] = false; delete keyReleasePending[code]; }
+    else keyReleasePending[code] = 2;
+  }
+}
+// ステップを待たずに 1 回分の押下を取り出す（ヒットストップ中のポーズ用）
+function takeKeyPress(code) {
+  const pressed = !!keyPressLatch[code] || (keys[code] && !keyPrevState[code]);
+  if (pressed) { keyPressLatch[code] = false; keyPrevState[code] = true; }
+  return pressed;
 }
 
 // Touch controls setup
@@ -581,7 +692,9 @@ const _padPrev={};
 function _readGamepad(){
   if(!saveData.settings.gamepadEnabled) return {};
   if(typeof navigator==='undefined'||!navigator.getGamepads) return {};
-  const pads=navigator.getGamepads();
+  let pads;
+  // 権限や埋め込み先の制約で例外になる環境がある
+  try { pads=navigator.getGamepads(); } catch { return {}; }
   for(const p of pads){
     if(!p) continue;
     const b=p.buttons, ax=p.axes;
@@ -608,9 +721,20 @@ function _readGamepad(){
   }
   return {};
 }
+// START ボタンの押下（ポーズ用）。対戦入力とは別に見る
+let _padStartPrev=false;
+function padStartPressed(){
+  if(!saveData.settings.gamepadEnabled) return false;
+  if(typeof navigator==='undefined'||!navigator.getGamepads) return false;
+  let down=false;
+  try { for(const p of navigator.getGamepads()) if(p&&p.buttons[9]&&p.buttons[9].pressed) down=true; } catch {}
+  const edge=down&&!_padStartPrev; _padStartPrev=down;
+  return edge;
+}
 function gamepadConnected(){
   if(typeof navigator==='undefined'||!navigator.getGamepads) return null;
-  const pads=navigator.getGamepads();
+  let pads;
+  try { pads=navigator.getGamepads(); } catch { return null; }
   for(const p of pads) if(p) return p.id;
   return null;
 }
@@ -2388,22 +2512,23 @@ function drawHUD(ctx) {
   ctx.fillStyle='rgba(210,218,235,0.75)';ctx.font='12px sans-serif';ctx.textAlign='left';
   ctx.fillText(`通算 ${saveData.totalWins}W ${saveData.totalLosses}L  KO:${saveData.totalKOs}`,p1X+12+ROUNDS_TO_WIN*20+4,barY+barH+28);
 
-  // 操作ヒント / トレーニング情報
+  // 操作ヒント / トレーニング情報（割り当てを変えていても正しく出す）
   if(!isMobile){
+    const kb=saveData.settings.keybinds.p1, K=_keyDisplay;
     if(game.mode==='training'){
       ctx.fillStyle='rgba(220,230,250,0.35)';ctx.font='10px monospace';ctx.textAlign='left';
-      ctx.fillText('Space:パンチ  Shift:キック  Z:必殺  X:投げ  C:防御  ↓+Shift:足払い  ↑+Space:アッパー  →→:ダッシュ',50,H-12);
+      ctx.fillText(`${_keyHintLine()}  ${K(kb.down)}+${K(kb.heavy)}:足払い  ${K(kb.up)}+${K(kb.light)}:アッパー`,50,H-12);
       // トレーニング情報（ガラスパネル）
       FX.glass(ctx,W-208,GROUND_Y+8,196,H-GROUND_Y-18,10,'rgba(10,14,28,0.6)','rgba(140,180,240,0.3)');
       ctx.fillStyle='#cdd';ctx.font='bold 11px sans-serif';ctx.textAlign='left';
       ctx.fillText('TRAINING',W-198,GROUND_Y+25);
       ctx.fillStyle='#99a';ctx.font='10px sans-serif';
       const p1=game.p1;
-      const info=[`State: ${p1.fstate}`,`Combo: ${p1.comboCount}`,`Super: ${Math.floor(p1.super)}%`,'','Esc: ポーズ/技表'];
+      const info=[`State: ${p1.fstate}`,`Combo: ${p1.comboCount}`,`Super: ${Math.floor(p1.super)}%`,'Esc: ポーズ / 技表 / 終了'];
       info.forEach((l,i)=>ctx.fillText(l,W-198,GROUND_Y+44+i*14));
     } else {
       ctx.fillStyle='rgba(220,230,250,0.35)';ctx.font='10px monospace';ctx.textAlign='center';
-      ctx.fillText('Space:パンチ  Shift:キック  Z:必殺  X:投げ  C:防御  Esc:ポーズ',W/2,H-12);
+      ctx.fillText(`${_keyHintLine()}  Esc:ポーズ`,W/2,H-12);
     }
   }
 }
@@ -2691,6 +2816,7 @@ function _settingsRows(){
   rows.push({type:'difficulty', label:'難易度', adjust:true});
   rows.push({type:'controlScheme', label:'操作モード', adjust:true});
   rows.push({type:'gamepad', label:'ゲームパッド', adjust:true});
+  rows.push({type:'sound', label:'サウンド', adjust:true});
   rows.push({type:'header', label:'— 1P キー設定 —'});
   for(const a of ['up','down','left','right','attack','light','heavy','special','throw_btn','guard']){
     rows.push({type:'keybind', label:_actionLabel(a), action:a, player:'p1'});
@@ -2729,6 +2855,8 @@ function _settingsAdjust(row, dir){
   } else if(row.type==='gamepad'){
     s.gamepadEnabled=!s.gamepadEnabled;
     Storage.save(saveData);
+  } else if(row.type==='sound'){
+    AudioEngine.setMuted(!s.muted);
   }
 }
 
@@ -2746,10 +2874,17 @@ function _settingsValueText(row){
     const id=gamepadConnected();
     return s.gamepadEnabled?(id?`接続中: ${id.substring(0,28)}`:'有効 (未検出)'):'無効';
   }
+  if(row.type==='sound') return s.muted?'OFF':'ON';
   if(row.type==='keybind'){
     return _keyDisplay(s.keybinds[row.player||'p1'][row.action]);
   }
   return '';
+}
+
+// 画面下に出す 1P の操作ヒント
+function _keyHintLine(){
+  const kb=saveData.settings.keybinds.p1, K=_keyDisplay;
+  return `${K(kb.light)}:パンチ  ${K(kb.heavy)}:キック  ${K(kb.special)}:必殺  ${K(kb.throw_btn)}:投げ  ${K(kb.guard)}:防御`;
 }
 
 function _keyDisplay(code){
@@ -2833,6 +2968,9 @@ function drawSettings(ctx){
     } else if(row.type==='gamepad'){
       ctx.fillStyle=saveData.settings.gamepadEnabled?'#88ddaa':'#888';ctx.font='13px sans-serif';ctx.textAlign='right';
       ctx.fillText(_settingsValueText(row),px+pw-24,ry+15);
+    } else if(row.type==='sound'){
+      ctx.fillStyle=saveData.settings.muted?'#888':'#88ddaa';ctx.font='bold 13px sans-serif';ctx.textAlign='right';
+      ctx.fillText(`◀ ${_settingsValueText(row)} ▶`,px+pw-24,ry+15);
     } else if(row.type==='keybind'){
       const isRebinding=game.settingsRebindAction===row.action&&game.settingsRebindPlayer===row.player&&isSel;
       if(isRebinding){
@@ -3142,7 +3280,6 @@ const game = {
     if(playerMatch&&playerMatch.winner&&playerMatch.winner!==playerChar){
       // Player eliminated - show final bracket then go to title
       this.state=STATE.MATCH_END;this.matchEndTimer=300;
-      saveData.totalLosses++;Storage.save(saveData);
       return;
     }
 
@@ -3174,7 +3311,6 @@ const game = {
       // Tournament complete!
       this.state=STATE.TOURNAMENT_CHAMPION;
       this.matchEndTimer=300;
-      saveData.totalWins++;Storage.save(saveData);
       return;
     }
 
@@ -3199,7 +3335,7 @@ const game = {
 
   startRound() {
     this.state=STATE.INTRO;this.introTimer=150;this.timer=ROUND_TIME;this.projectiles=[];
-    this.p1.reset(250);this.p2.reset(710);this.doubleKO=false;AudioEngine.play('round');
+    this.p1.reset(250);this.p2.reset(710);this.doubleKO=false;this.timeUpDraw=false;AudioEngine.play('round');
   },
 
   showDialogue() {
@@ -3207,20 +3343,23 @@ const game = {
   },
 
   update() {
-    this.frameCount++;updateInputState();
+    this.frameCount++;
     // Fade transition
     if(this.fadeDir!==0){this.fadeAlpha+=this.fadeDir*0.05;
       if(this.fadeAlpha>=1){this.fadeAlpha=1;this.fadeDir=0;if(this.fadeCallback){this.fadeCallback();this.fadeCallback=null;this.fadeDir=-1;}}
       if(this.fadeAlpha<=0){this.fadeAlpha=0;this.fadeDir=0;}
     }
-    // Slow motion
+    // ポーズ。ヒットストップより先に見る（後だと押下を取りこぼす）。
+    // P は 2P の投げと重なるので使わない
+    const padStart=padStartPressed();
+    if(this.state===STATE.FIGHTING&&(takeKeyPress('Escape')||padStart)){this.setPaused(!this.paused);return;}
+    if(this.paused){updateInputState();this._updatePause();return;}
+    // Slow motion（止めている間は入力を消費しない）
     if(this.slowMoFrames>0){this.slowMoFrames--;if(this.frameCount%3!==0)return;}
     if(this.hitstopFrames>0){this.hitstopFrames--;return;}
+    updateInputState();
     // Screen flash decay
     if(this.screenFlash>0)this.screenFlash--;
-    // Pause check
-    if(this.state===STATE.FIGHTING&&(keyJustPressed['Escape']||keyJustPressed['KeyP'])){this.paused=!this.paused;return;}
-    if(this.paused)return;
     // Damage numbers
     for(let i=this.damageNumbers.length-1;i>=0;i--){if(!this.damageNumbers[i].update())this.damageNumbers.splice(i,1);}
 
@@ -3243,6 +3382,30 @@ const game = {
 
     for(let i=particles.length-1;i>=0;i--){if(!particles[i].update())particles.splice(i,1);}
     this.screenShake*=SHAKE_DECAY;if(this.screenShake<0.5)this.screenShake=0;
+  },
+
+  setPaused(v) { this.paused=v;this.pauseIndex=0; },
+  // 窓を離れたら止める。戻ってきたら対戦が進んでいた、を防ぐ
+  autoPause() { if(this.state===STATE.FIGHTING&&!this.paused)this.setPaused(true); },
+  _updatePause() {
+    const N=PAUSE_ITEMS.length;
+    if(keyJustPressed['ArrowUp']||keyJustPressed['KeyW']){this.pauseIndex=(this.pauseIndex-1+N)%N;AudioEngine.play('select');}
+    if(keyJustPressed['ArrowDown']||keyJustPressed['KeyS']){this.pauseIndex=(this.pauseIndex+1)%N;AudioEngine.play('select');}
+    if(keyJustPressed['Enter']||keyJustPressed['Space'])this.pauseSelect(this.pauseIndex);
+  },
+  pauseSelect(i) {
+    const id=PAUSE_ITEMS[i];
+    if(id==='resume'){this.setPaused(false);}
+    else if(id==='sound'){AudioEngine.setMuted(!saveData.settings.muted);AudioEngine.play('select');}
+    else if(id==='quit'){
+      // 対戦を捨ててタイトルへ。トレーニングはここからしか抜けられない
+      this.setPaused(false);AudioEngine.stopBGM();
+      particles.length=0;this.projectiles=[];this.damageNumbers.length=0;
+      this.hitstopFrames=0;this.slowMoFrames=0;this.screenShake=0;this.screenFlash=0;
+      this.tournament=null;this.state=STATE.TITLE;
+      // 決定キーを押したままタイトルへ入るので、そのまま項目を選ばないようにする
+      this._confirmHeld=true;this._navHeld=true;
+    }
   },
 
   _updateTitle() {
@@ -3420,6 +3583,9 @@ const game = {
       this.p1.fstate=FSTATE.KNOCKDOWN;this.p1.knockdownTime=60;this.p1.vy=-6;
       this.p2.fstate=FSTATE.KNOCKDOWN;this.p2.knockdownTime=60;this.p2.vy=-6;
       this.doubleKO=true;
+    } else if(!isKO&&this.p1.hp===this.p2.hp){
+      // 時間切れで体力が同じなら引き分け（以前は 2P の勝ちになっていた）
+      this.doubleKO=true;this.timeUpDraw=true;
     } else if(this.p2.hp<=0||this.p1.hp>this.p2.hp){
       this.p2.hp=Math.max(0,this.p2.hp);this.p1.wins++;
       this.p1.fstate=FSTATE.VICTORY;this.p2.fstate=FSTATE.DEFEAT;
@@ -3598,7 +3764,7 @@ const game = {
     ctx.filter='none';
     ctx.clearRect(0,0,W,H);
     ctx.save();
-    if(this.screenShake>0)ctx.translate((Math.random()-0.5)*this.screenShake*2,(Math.random()-0.5)*this.screenShake*2);
+    if(this.screenShake>0&&!REDUCED_MOTION.matches)ctx.translate((Math.random()-0.5)*this.screenShake*2,(Math.random()-0.5)*this.screenShake*2);
 
     switch(this.state) {
       case STATE.TITLE: drawTitle(ctx);break;
@@ -3701,12 +3867,12 @@ const game = {
             ctx.save();
             ctx.lineWidth=5;ctx.strokeStyle='#3a0808';ctx.lineJoin='round';
             ctx.font='bold 58px "Helvetica Neue","Arial Black",sans-serif';
-            ctx.strokeText('DOUBLE K.O.!',W/2,H/2+10);
+            ctx.strokeText(this.timeUpDraw?'DRAW':'DOUBLE K.O.!',W/2,H/2+10);
             ctx.shadowColor='#ff3344';ctx.shadowBlur=22;
             const dg=ctx.createLinearGradient(0,H/2-30,0,H/2+30);
             dg.addColorStop(0,'#ff8888');dg.addColorStop(0.5,'#ff3344');dg.addColorStop(1,'#aa0011');
             ctx.fillStyle=dg;
-            ctx.fillText('DOUBLE K.O.!',W/2,H/2+10);
+            ctx.fillText(this.timeUpDraw?'DRAW':'DOUBLE K.O.!',W/2,H/2+10);
             ctx.restore();
           } else {
             const winner=this.p1.fstate===FSTATE.VICTORY?this.p1:this.p2;
@@ -3741,35 +3907,46 @@ const game = {
           // 背景ブラー風
           ctx.fillStyle='rgba(8,10,18,0.78)';ctx.fillRect(0,0,W,H);
           // パネル
-          const pw=460,ph=380;
+          const pw=460,ph=420;
           FX.glass(ctx,W/2-pw/2,H/2-ph/2,pw,ph,16,'rgba(20,24,40,0.8)','rgba(180,200,240,0.4)');
           ctx.textAlign='center';
           ctx.save();
           ctx.shadowColor='rgba(255,200,100,0.5)';ctx.shadowBlur=14;
           ctx.fillStyle='#ffcc55';ctx.font='bold 36px "Helvetica Neue",sans-serif';
-          ctx.fillText('PAUSE',W/2,H/2-130);
+          ctx.fillText('PAUSE',W/2,H/2-146);
           ctx.restore();
           ctx.fillStyle='rgba(180,200,230,0.55)';ctx.font='11px sans-serif';
-          ctx.fillText('— 操作一覧 —',W/2,H/2-110);
+          ctx.fillText('— 操作一覧 —',W/2,H/2-122);
           ctx.fillStyle='#dde';ctx.font='14px sans-serif';
-          const moveLines=[
-            'Space: パンチ (軽攻撃)',
-            'Shift: キック (重攻撃)',
-            'Z: 必殺技      X: 投げ (近距離)',
-            '↓ + Shift: 足払い  ↑ + Space: アッパー',
-            '空中 ↓ + Shift: 急降下キック',
+          const kb=saveData.settings.keybinds.p1, K=_keyDisplay;
+          // 割り当てを変えていても正しく読めるよう、現在の設定から組み立てる
+          const moveLines=isMobile?[
+            'パンチ / キック: 攻撃',
+            '必殺: 必殺技      投げ: 近距離で投げ',
+            '↓ + キック: 足払い  ↑ + パンチ: アッパー',
+            '空中 ↓ + キック: 急降下キック',
             '→→: ダッシュ    ←←: バックステップ',
-            'C: 防御 (← 後ろ入力でも可)',
+            '防御: ガード (後ろ入力でも可)',
+          ]:[
+            `${K(kb.light)}: パンチ (軽攻撃)    ${K(kb.heavy)}: キック (重攻撃)`,
+            `${K(kb.special)}: 必殺技      ${K(kb.throw_btn)}: 投げ (近距離)`,
+            `${K(kb.down)} + ${K(kb.heavy)}: 足払い  ${K(kb.up)} + ${K(kb.light)}: アッパー`,
+            `空中 ${K(kb.down)} + ${K(kb.heavy)}: 急降下キック`,
+            `${K(kb.right)}${K(kb.right)}: ダッシュ    ${K(kb.left)}${K(kb.left)}: バックステップ`,
+            `${K(kb.guard)}: 防御 (後ろ入力でも可)`,
           ];
-          moveLines.forEach((l,i)=>ctx.fillText(l,W/2,H/2-80+i*26));
-          // 再開
-          const pulse=Math.sin(this.frameCount*0.1)*0.3+0.7;
-          ctx.save();
-          ctx.shadowColor='#ffcc55';ctx.shadowBlur=10*pulse;
-          ctx.fillStyle=`rgba(255,210,120,${0.7+pulse*0.3})`;
-          ctx.font='bold 14px sans-serif';
-          ctx.fillText('Esc / P で再開',W/2,H/2+150);
-          ctx.restore();
+          moveLines.forEach((l,i)=>ctx.fillText(l,W/2,H/2-94+i*26));
+          // メニュー
+          const labels={resume:'再開',sound:`サウンド: ${saveData.settings.muted?'OFF':'ON'}`,quit:'タイトルへ戻る'};
+          PAUSE_ITEMS.forEach((id,i)=>{
+            const y=PAUSE_MENU.y+i*PAUSE_MENU.gap, sel=i===this.pauseIndex;
+            if(sel){ctx.fillStyle='rgba(255,204,85,0.16)';FX.roundRect(ctx,W/2-PAUSE_MENU.halfWidth,y-18,PAUSE_MENU.halfWidth*2,26,8);ctx.fill();}
+            ctx.fillStyle=sel?'#ffd27a':'rgba(221,221,238,0.85)';
+            ctx.font=(sel?'bold ':'')+'15px sans-serif';
+            ctx.fillText((sel?'▶ ':'')+labels[id],W/2,y);
+          });
+          ctx.fillStyle='rgba(180,200,230,0.6)';ctx.font='11px sans-serif';
+          ctx.fillText(isMobile?'タップで選択':'↑/↓ で選択  Enter で決定  Esc で再開',W/2,H/2+198);
         }
 
         if(this.state===STATE.MATCH_END){
@@ -3935,6 +4112,13 @@ canvas.addEventListener('click', e => {
   const x=(e.clientX-rect.left)/rect.width*W;
   const y=(e.clientY-rect.top)/rect.height*H;
 
+  // ポーズメニュー（マウス・タッチ共通）
+  if(game.paused){
+    const i=Math.round((y-PAUSE_MENU.y+5)/PAUSE_MENU.gap);
+    if(i>=0&&i<PAUSE_ITEMS.length&&Math.abs(x-W/2)<PAUSE_MENU.halfWidth){game.pauseIndex=i;game.pauseSelect(i);}
+    return;
+  }
+
   // タイトルメニューはマウスでも選べる（タッチ端末に限らない）
   if(game.state===STATE.TITLE){
     const i=Math.floor((y-TITLE_MENU.y+TITLE_MENU.gap/2)/TITLE_MENU.gap);
@@ -3971,10 +4155,65 @@ canvas.addEventListener('click', e => {
 
 // === GAME LOOP ===
 game.init();
-function gameLoop(){
-  try { game.update(); } catch(e){ console.error('update error:', e); }
-  try { game.render(); } catch(e){ console.error('render error:', e); }
+// 論理は 60Hz 固定で進める。以前は描画 1 回につき 1 ステップだったため、
+// 120Hz の画面では倍速、重い端末では遅くなっていた
+const STEP_MS = 1000 / 60;
+const MAX_FRAME_MS = 100; // 裏から戻った直後などの大きな空白は切り捨てる
+const MAX_STEPS = 5;
+let lastFrameTime = 0, stepAccumulator = 0;
+const reportedErrors = new Set();
+// 同じ例外を毎フレーム出し続けない
+function reportOnce(where, e){
+  const key = where + ':' + (e && e.message);
+  if (reportedErrors.has(key)) return;
+  reportedErrors.add(key);
+  console.error(where + ' error:', e);
+}
+function gameLoop(now){
+  let dt = lastFrameTime ? now - lastFrameTime : STEP_MS;
+  lastFrameTime = now;
+  if (dt > MAX_FRAME_MS) dt = MAX_FRAME_MS;
+  // 60Hz の画面では計測の揺れで 0 回 / 2 回のステップが混ざる。近ければ 1 回に丸める
+  if (Math.abs(dt - STEP_MS) < 2) dt = STEP_MS;
+  stepAccumulator += dt;
+  let steps = 0;
+  while (stepAccumulator >= STEP_MS - 0.01 && steps < MAX_STEPS) {
+    try { game.update(); } catch(e){ reportOnce('update', e); }
+    stepAccumulator -= STEP_MS; steps++;
+  }
+  if (steps === MAX_STEPS) stepAccumulator = 0;
+  if (stepAccumulator < 0) stepAccumulator = 0;
+  try { game.render(); } catch(e){ reportOnce('render', e); }
+  syncPauseButton();
   requestAnimationFrame(gameLoop);
 }
+
+// タッチ端末とマウス用のポーズボタン。対戦中だけ出す
+const pauseBtn = document.getElementById('pauseBtn');
+let pauseBtnShown = false;
+const touchControlsEl = document.getElementById('touchControls');
+let touchHiddenForPause = false;
+function syncPauseButton(){
+  // ポーズ中はタッチ操作を隠す。重なってメニューを押せなくなる
+  if (game.paused !== touchHiddenForPause) {
+    touchHiddenForPause = game.paused;
+    touchControlsEl.style.visibility = game.paused ? 'hidden' : '';
+  }
+  const show = game.state === STATE.FIGHTING && !game.paused;
+  if (show === pauseBtnShown) return;
+  pauseBtnShown = show;
+  pauseBtn.hidden = !show;
+  if (show) placePauseButton();
+}
+// タイマーの真下に置く。体力ゲージ・操作ヒント・タッチ操作のどれとも重ならない位置
+const PAUSE_BTN_Y = 136;
+function placePauseButton(){
+  const r = canvas.getBoundingClientRect();
+  pauseBtn.style.left = (r.left + r.width / 2) + 'px';
+  pauseBtn.style.top = (r.top + r.height * PAUSE_BTN_Y / H) + 'px';
+}
+window.addEventListener('resize', () => { if (pauseBtnShown) placePauseButton(); });
+pauseBtn.addEventListener('click', () => { AudioEngine.ensure(); game.autoPause(); canvas.focus(); });
+
 requestAnimationFrame(gameLoop);
 canvas.tabIndex=1;canvas.focus();
