@@ -55,6 +55,25 @@
       z-index: 5;
     }
   }
+  /* 対戦中だけ出すポーズボタン。位置はタイマーの下に JS で合わせる */
+  #pauseBtn {
+    position: fixed;
+    transform: translate(-50%, -50%);
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    border: 1px solid rgba(220, 230, 255, 0.45);
+    background: rgba(16, 20, 34, 0.72);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    z-index: 20;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #pauseBtn[hidden] { display: none; }
+  #pauseBtn span {
+    display: block; width: 12px; height: 14px;
+    border-left: 4px solid #e6ebff; border-right: 4px solid #e6ebff;
+  }
+  #pauseBtn:focus-visible { outline: 2px solid #ffd27a; outline-offset: 2px; }
   /* Touch controls overlay */
   #touchControls {
     display: none;
@@ -267,6 +286,9 @@
 <div id="gameContainer">
   <canvas id="gameCanvas"></canvas>
 </div>
+<button id="pauseBtn" type="button" aria-label="一時停止" hidden>
+  <span aria-hidden="true"></span>
+</button>
 <p id="rotateHint">横向きにすると、大きな画面で遊べます</p>
 
 <div id="touchControls">
