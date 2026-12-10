@@ -792,6 +792,10 @@ function syncPadMenuKeys(){
   if(inMenu&&saveData.settings.gamepadEnabled&&typeof navigator!=='undefined'&&navigator.getGamepads){
     try { for(const p of navigator.getGamepads()) if(p){pad=p;break;} } catch {}
   }
+  if(pad){
+    _padPrev.heavy=!!(pad.buttons[2]&&pad.buttons[2].pressed);
+    _padPrev.special=!!(pad.buttons[3]&&pad.buttons[3].pressed);
+  }
   for(const [btn,code] of PAD_MENU_MAP){
     let down=false;
     if(pad){
@@ -800,6 +804,13 @@ function syncPadMenuKeys(){
       if(code==='ArrowDown') down=down||pad.axes[1]>0.5;
       if(code==='ArrowLeft') down=down||pad.axes[0]<-0.5;
       if(code==='ArrowRight') down=down||pad.axes[0]>0.5;
+    }
+    // 対戦側の「押した瞬間」判定にも押下状態を引き継ぐ。決定ボタンを
+    // 押したまま対戦に入っても、開幕で攻撃が暴発しない
+    if(pad&&btn<4){
+      const held=!!(pad.buttons[btn]&&pad.buttons[btn].pressed);
+      if(btn===0){_padPrev.light=held;_padPrev.attack=held;}
+      else if(btn===1) _padPrev.throw_btn=held;
     }
     if(down===!!_padMenuHeld[code]) continue;
     _padMenuHeld[code]=down;keys[code]=down;
@@ -4330,16 +4341,21 @@ function reportOnce(where, e){
   reportedErrors.add(key);
   console.error(where + ' error:', e);
 }
-// 1 フレームが SLOW_FRAME_MS を超える状態が続いたら、演出を軽くする。
-// 一度下げたら戻さない（上げ下げを繰り返すと見た目がちらつく）
+// フレーム時間の移動平均が SLOW_FRAME_MS を超えたまま SLOW_HOLD_MS 続いたら、
+// 演出を軽くする。一度下げたら戻さない（上げ下げを繰り返すと見た目がちらつく）。
+// 平均で見るので、単発の引っかかりでは下がらず、平均が戻れば計り直しになる
 const SLOW_FRAME_MS = 28, SLOW_HOLD_MS = 3000;
-let slowFrameMs = 0;
+const FRAME_AVG_WEIGHT = 0.1, FRAME_SAMPLE_MAX_MS = 500;
+let frameAvgMs = STEP_MS, slowStreakMs = 0, skipFrameCost = false;
+// 裏から戻った直後の 1 フレームは、止まっていた時間であって負荷ではない
+document.addEventListener('visibilitychange', () => { skipFrameCost = true; });
 function watchFrameCost(dt){
   if (LOW_FX || document.hidden) return;
-  // 裏から戻った直後の大きな空白は負荷ではない
-  if (dt > MAX_FRAME_MS * 3) { slowFrameMs = 0; return; }
-  slowFrameMs = dt > SLOW_FRAME_MS ? slowFrameMs + dt : Math.max(0, slowFrameMs - dt);
-  if (slowFrameMs > SLOW_HOLD_MS) LOW_FX = true;
+  if (skipFrameCost) { skipFrameCost = false; return; }
+  const sample = Math.min(dt, FRAME_SAMPLE_MAX_MS);
+  frameAvgMs += (sample - frameAvgMs) * FRAME_AVG_WEIGHT;
+  slowStreakMs = frameAvgMs > SLOW_FRAME_MS ? slowStreakMs + sample : 0;
+  if (slowStreakMs > SLOW_HOLD_MS) LOW_FX = true;
 }
 function gameLoop(now){
   let dt = lastFrameTime ? now - lastFrameTime : STEP_MS;
